@@ -1,0 +1,8 @@
+{
+    "OpenRGBPluginAPIVersion": 5,
+    "Id": "OpenRGBMouseSyncPlugin",
+    "Name": "Mouse Sync (AJAZZ AJ139 PRO)",
+    "VersionStr": "1.0",
+    "Commit": "local",
+    "Url": ""
+}

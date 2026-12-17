@@ -1,0 +1,23 @@
+# build artifacts
+build/
+Qt/
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.dll
+*.exe
+Makefile
+Makefile.Debug
+Makefile.Release
+.qmake.stash
+aqtinstall.log
+
+# python
+__pycache__/
+*.pyc
+
+# release zips (budowane skryptem/publikowane w Releases)
+dist/*.zip
+*.log
