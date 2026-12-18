@@ -19,7 +19,10 @@
 #include <QSpinBox>
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "OpenRGBPluginInterface.h"
@@ -75,6 +78,11 @@ private:
         qint64                  external_until_ms  = 0;
         unsigned int            candidate_color    = 0;
         qint64                  candidate_since_ms = 0;
+        /* sledzenie zmian koloru (wykrywanie animacji np. z wtyczki Effects) */
+        bool                    color_valid        = false;
+        bool                    color_streaming    = false;
+        qint64                  last_color_ms      = 0;
+        unsigned int            last_color_seen    = 0;
     };
 
     struct MouseSnapshot
@@ -106,13 +114,46 @@ private:
     void LoadSettings();
     void SaveSettings();
 
-    /* natywny protokol AJAZZ (fizyczna mysz) */
+    /* natywny protokol AJAZZ (fizyczna mysz) - wysylka w osobnym watku */
+    struct AjazzRequest
+    {
+        bool         valid      = false;
+        int          effect     = 0;
+        unsigned int color      = 0;
+        int          brightness = 10;
+    };
     void    ApplyAjazzToMouse();
+    void    EnqueueAjazz(int effect, unsigned int color, int brightness);
+    void    AjazzWorkerLoop();
+    void    SendAjazzState(int effect, unsigned int color, int brightness);
+    void    StopAjazzWorker();
     bool    OpenAjazzDevice();
     void    CloseAjazzDevice();
     void    SendAjazzPacket(unsigned char* buf);
     void    SendAjazzBegin();
     void*   ajazz_handle_ = nullptr;
+
+    std::thread                 ajazz_thread_;
+    std::mutex                  ajazz_mutex_;
+    std::condition_variable     ajazz_cv_;
+    AjazzRequest                ajazz_pending_;
+    bool                        ajazz_stop_          = false;
+    bool                        ajazz_worker_running_ = false;
+    unsigned char               ajazz_last_mode_          = 0;
+    int                         ajazz_last_bright_        = -1;
+    unsigned int                ajazz_last_color_         = 0;
+    bool                        ajazz_have_last_          = false;
+    qint64                      ajazz_last_log_ms_        = 0;
+    qint64                      ajazz_last_color_send_ms_ = 0;
+
+    /* wykrywanie strumienia kolorow (np. wtyczka Effects / animacja) */
+    qint64                      last_mouse_change_ms_ = 0;
+    qint64                      stream_last_ms_       = 0;
+    bool                        streaming_            = false;
+
+    /* lustrzenie animacji z innych urzadzen na mysz (np. wtyczka Effects,
+       ktora nie obejmuje myszy) */
+    qint64                      mirror_last_ms_       = 0;
 
     /* API i stan */
     OpenRGBPluginAPIInterface*  api_            = nullptr;

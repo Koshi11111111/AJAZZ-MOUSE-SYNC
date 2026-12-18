@@ -12,9 +12,14 @@ packets this firmware ignores.
 ## Features
 
 * **Mouse → everything**: change color or mode on the mouse in OpenRGB → all other
-  devices follow instantly. Hardware modes `Static`, `Breathing`, `Rainbow Wave`,
+  devices follow instantly. Modes `Static`, `Breathing`, `Rainbow Wave`,
   `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing`, `Off` are emulated in
-  software on the other devices.
+  software on the other devices — and on the **physical mouse** too: the AJAZZ
+  firmware only has two hardware effects (`Steady`, `Breathing`), so for the other
+  modes the plugin puts the mouse in `Steady` and streams the animation colors to it.
+* **Smooth cursor**: the firmware pauses mouse-movement reporting for a moment on
+  every color-change packet, so color updates are only sent while the cursor is idle
+  (moving the mouse never stutters; the colors animate when the mouse rests).
 * **Everything → mouse (two-way)**: change the color on any other device in OpenRGB
   (motherboard, RAM, GPU, strip…) → the mouse is set to `Static` with that color and
   every device receives it. (The new color must be solid and stable for ~0.8 s.)
@@ -61,6 +66,14 @@ Open OpenRGB → the **"Mouse Sync"** tab appears on the top bar (plus a tray-me
 * On mouse change → mode/brightness + color packets are sent to the physical mouse
   (AJAZZ protocol, `Sleep(400)` between mode and color) and the state is pushed to all
   other devices (direct per-LED colors or a 25 fps software animation for animated modes).
+* AJAZZ packets are queued to a **worker thread** (the GUI never blocks): the worker
+  sends mode → 400 ms → color, coalesces pending updates, throttles color-only updates
+  to ~5 Hz and pauses them while the cursor moves (`GetCursorPos` polling). For the
+  software-emulated modes the worker also receives the animation frames of the mouse
+  itself, so the physical mouse follows the effect (at a smooth ~5 Hz while idle).
+* Effects streamed by another program (e.g. the OpenRGB Effects plugin) are detected
+  per device (`color_streaming`); the first streaming device becomes the mirror color
+  source for the mouse and is never mistaken for a static color.
 * On target-device change → the new solid color is adopted as master after 0.8 s
   stability; the mouse is set to `Static` with that color and everything is repainted.
 * Devices that are animated by another program via SDK (e.g. Aurora driving a Logitech
@@ -70,12 +83,16 @@ Open OpenRGB → the **"Mouse Sync"** tab appears on the top bar (plus a tray-me
 
 ## Known limitations
 
-* Verified mode IDs on hardware: `01 = Steady/Static`, `02 = Breathing`.
-  `03..06` (Streaming/Neon/Single color flow/Colorful breathing) are assumed from the
-  AJAZZ UI order — fix `aj_mode_map` in the plugin if one of them does not match.
-  `Off` uses the captured `4C 02 00 55` packet.
-* Changing color/mode freezes the OpenRGB GUI for ~0.5 s (the firmware needs ~400 ms
-  between mode and color packets).
+* The AJAZZ firmware only has **two hardware lighting modes**: `01 = Steady`,
+  `02 = Breathing`. Clicking every lighting mode in the AJAZZ driver app only ever
+  emits those two packets (verified by sniffing all 7 UI buttons). OpenRGB modes
+  `Rainbow Wave`, `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing` are
+  therefore emulated: the mouse is put in `Steady` and receives streamed animation
+  colors (~5 Hz). `Off` uses the captured `4C 02 00 55` packet.
+* Each color-change packet makes the firmware pause mouse-movement reporting for a
+  moment (visible cursor stutter at high update rates). The plugin therefore sends
+  color-only updates only while the cursor is idle and holds them back while the
+  mouse moves.
 * An active effect from the **OpenRGB Effects plugin** overrides colors — stop it
   (`Effects → Stop`).
 * Plugin runs in the OpenRGB GUI process (the OpenRGB service does not load plugins).

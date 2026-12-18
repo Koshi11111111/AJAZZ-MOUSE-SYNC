@@ -12,9 +12,14 @@ w OpenRGB wysyła pakiety, których to firmware nie przyjmuje.
 ## Funkcje
 
 * **Mysz → reszta**: zmień kolor lub tryb na myszce w OpenRGB → pozostałe urządzenia
-  dostosowują się od razu. Tryby sprzętowe (`Static`, `Breathing`, `Rainbow Wave`,
+  dostosowują się od razu. Tryby (`Static`, `Breathing`, `Rainbow Wave`,
   `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing`, `Off`) są odtwarzane
-  programowo na innych urządzeniach.
+  programowo na innych urządzeniach — a także na **fizycznej myszy**: firmware AJAZZ
+  ma tylko dwa sprzętowe efekty (`Steady`, `Breathing`), więc dla pozostałych trybów
+  plugin ustawia mysz na `Steady` i strumieniuje jej kolory animacji.
+* **Płynny kursor**: firmware po każdym pakiecie zmiany koloru na chwilę wstrzymuje
+  raportowanie ruchu, dlatego aktualizacje koloru lecą tylko wtedy, gdy kursor stoi
+  (ruch myszy nigdy się nie zacina; kolory animują, gdy mysz odpoczywa).
 * **Reszta → mysz (dwukierunkowo)**: zmień kolor na dowolnym innym urządzeniu w OpenRGB
   (płyta, RAM, GPU, pasek…) → mysz dostaje `Static` z tym kolorem, a wszystkie urządzenia
   są przemalowane. (Nowy kolor musi być jednolity i utrzymać się ~0,8 s.)
@@ -56,6 +61,14 @@ Otwórz OpenRGB → na górnym pasku pojawi się zakładka **„Mouse Sync”** 
 * Zmiana na myszce → do fizycznej myszki lecą pakiety tryb+jasność i kolor (protokół AJAZZ,
   `Sleep(400)` między trybem a kolorem), a stan idzie na resztę urządzeń (kolory per-LED
   albo animacja 25 fps dla trybów animowanych).
+* Pakiety AJAZZ są kolejkowane do **wątku roboczego** (GUI się nie blokuje): wątek
+  wysyła tryb → 400 ms → kolor, skleja oczekujące aktualizacje, throttluje zmiany
+  samego koloru do ~5 Hz i wstrzymuje je, gdy kursor się rusza (polling `GetCursorPos`).
+  Dla trybów emulowanych programowo wątek dostaje też klatki animacji samej myszy,
+  więc fizyczna mysz nadąża za efektem (~5 Hz, gdy stoi).
+* Efekty strumieniowane przez inny program (np. wtyczkę OpenRGB Effects) są wykrywane
+  per urządzenie (`color_streaming`); pierwsze takie urządzenie staje się źródłem koloru
+  dla myszy i nie jest mylone ze statycznym kolorem.
 * Zmiana na urządzeniu docelowym → po 0,8 s stabilności nowy kolor staje się „masterem”,
   mysz dostaje `Static` i wszystko jest przemalowane.
 * Urządzenia animowane przez inny program po SDK (np. Aurora dla klawiatury G513) są
@@ -65,12 +78,15 @@ Otwórz OpenRGB → na górnym pasku pojawi się zakładka **„Mouse Sync”** 
 
 ## Znane ograniczenia
 
-* Potwierdzone na sprzęcie ID trybów: `01 = Steady/Static`, `02 = Breathing`.
-  `03..06` (Streaming/Neon/Single color flow/Colorful breathing) przyjęte wg kolejności UI
-  AJAZZ — jeśli któryś się nie zgadza, popraw `aj_mode_map` w pluginie.
-  `Off` wysyła przechwycony pakiet `4C 02 00 55`.
-* Zmiana koloru/trybu zamraża GUI OpenRGB na ~0,5 s (firmware potrzebuje ~400 ms między
-  trybem a kolorem).
+* Firmware AJAZZ ma tylko **dwa sprzętowe tryby oświetlenia**: `01 = Steady`,
+  `02 = Breathing`. Przeklikanie wszystkich trybów w aplikacji AJAZZ (przechwycone
+  Frida) wysyła wyłącznie te dwa pakiety (7 przycisków UI). Tryby OpenRGB
+  `Rainbow Wave`, `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing` są więc
+  emulowane: mysz dostaje `Steady` i strumień kolorów animacji (~5 Hz). `Off` wysyła
+  przechwycony pakiet `4C 02 00 55`.
+* Każdy pakiet zmiany koloru powoduje chwilowe wstrzymanie raportowania ruchu przez
+  firmware (przy częstych zmianach kursor się zacina). Plugin wysyła więc zmiany koloru
+  tylko gdy kursor stoi, a wstrzymuje je podczas ruchu myszy.
 * Aktywny efekt z wtyczki **OpenRGB Effects** nadpisuje kolory — zatrzymaj go (`Effects → Stop`).
 * Plugin działa w procesie GUI OpenRGB (usługa OpenRGB nie ładuje pluginów).
 

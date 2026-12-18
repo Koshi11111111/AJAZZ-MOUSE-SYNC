@@ -292,6 +292,8 @@ OpenRGBMouseSyncPlugin::OpenRGBMouseSyncPlugin()
 
 OpenRGBMouseSyncPlugin::~OpenRGBMouseSyncPlugin()
 {
+    StopAjazzWorker();
+    CloseAjazzDevice();
     UnregisterCallbacks();
 }
 
@@ -375,6 +377,7 @@ void OpenRGBMouseSyncPlugin::Unload()
     UnregisterCallbacks();
     eval_queued_.store(false);
 
+    StopAjazzWorker();
     CloseAjazzDevice();
 }
 
@@ -553,6 +556,11 @@ void OpenRGBMouseSyncPlugin::ResolveDevices(bool force)
     last_mouse_ = MouseSnapshot();
     need_reapply_ = true;
 
+    streaming_            = false;
+    last_mouse_change_ms_ = 0;
+    stream_last_ms_       = 0;
+    mirror_last_ms_       = 0;
+
     /* wzorzec wykluczen */
     std::regex exclude_re;
     bool       has_exclude = false;
@@ -693,7 +701,21 @@ void OpenRGBMouseSyncPlugin::OnAnimFrame()
         anim_running_.store(false);
         return;
     }
+
     ApplyMouseToTargets(true);
+
+    /*-----------------------------------------------------*\
+    | Fizyczna mysz AJAZZ ma sprzetowo tylko Steady (01)    |
+    | i Breathing (02). Dla pozostalych efektow ustawiamy   |
+    | mysz na Steady i strumieniujemy jej kolory animacji   |
+    | (taka sama animacja jak na reszcie urzadzen).         |
+    \*-----------------------------------------------------*/
+    if(active_effect_ != EFFECT_BREATHING)
+    {
+        double t = anim_clock_.isValid() ? (double)anim_clock_.nsecsElapsed() / 1000000000.0 : 0.0;
+        unsigned int mcolor = evaluate_effect(active_effect_, t, 0, 1, master_color_, active_speed_, active_bright_);
+        EnqueueAjazz(active_effect_, mcolor, active_bright_);
+    }
 }
 
 void OpenRGBMouseSyncPlugin::ApplyMouseToTargets(bool animated_frame)
@@ -814,6 +836,15 @@ void OpenRGBMouseSyncPlugin::Tick()
         active_bright_ = snap.brightness;
         need_reapply_  = true;
 
+        /* wykrywanie strumienia kolorow (np. wtyczka Effects / animacja) */
+        qint64 mnow = monotonic_.isValid() ? monotonic_.elapsed() : 0;
+        if(last_mouse_change_ms_ != 0 && (mnow - last_mouse_change_ms_) < 400)
+        {
+            streaming_      = true;
+            stream_last_ms_ = mnow;
+        }
+        last_mouse_change_ms_ = mnow;
+
         ms_log(QString("Tick: zmiana myszki tryb='%1' kolor=%2 speed=%3 bright=%4 -> efekt=%5")
                    .arg(QString::fromStdString(snap.mode_name))
                    .arg(color_to_string(snap.color))
@@ -840,6 +871,113 @@ void OpenRGBMouseSyncPlugin::Tick()
     }
 
     if(effect_is_animated(active_effect_)) return; /* klatki wysyla OnAnimFrame */
+
+    qint64 now_ms = monotonic_.isValid() ? monotonic_.elapsed() : 0;
+
+    /*-----------------------------------------------------*\
+    | Strumien kolorow na myszce (np. wtyczka Effects      |
+    | sterujaca myszka albo przeciaganie koloru w GUI):     |
+    | nie dublujemy "statycznych" pushy na pozostale        |
+    | urzadzenia. Po zakonczeniu strumienia dosynchronizo-  |
+    | wujemy cele jednym pushem.                            |
+    \*-----------------------------------------------------*/
+    if(streaming_)
+    {
+        if((now_ms - stream_last_ms_) < 900)
+        {
+            if((now_ms - mirror_last_ms_) > 400)   /* to nie jest nasze lustrzenie */
+            {
+                need_reapply_ = false;
+                return;
+            }
+        }
+        else
+        {
+            streaming_    = false;
+            need_reapply_ = true;
+        }
+    }
+
+    /*-----------------------------------------------------*\
+    | Lustrzenie animacji z innych urzadzen na mysz.        |
+    | Wtyczka Effects nie obejmuje myszy (1 dioda), wiec    |
+    | gdy efekt animuje pozostale urzadzenia, kopiujemy na  |
+    | mysz kolor animowanego urzadzenia. Kazde urzadzenie   |
+    | szybko zmieniajace kolor jest oznaczone jako          |
+    | "color_streaming" - sluzy jako zrodlo koloru i jest    |
+    | pomijane w wykrywaniu zmian uzytkownika (adopcji).    |
+    | Fizyczna mysz dostaje kolor przez zwykly strumien     |
+    | zmian koloru myszki (AJAZZ worker w tle).             |
+    \*-----------------------------------------------------*/
+    {
+        RGBControllerInterface* stream_ctrl  = nullptr;
+        unsigned int            stream_color = 0;
+
+        for(size_t i = 0; i < devices_.size(); i++)
+        {
+            DeviceInfo& d = devices_[i];
+            if(d.is_mouse || d.ctrl == nullptr || d.excluded || !d.usable || d.external) continue;
+
+            bool usable = false;
+            double coverage = 0.0;
+            unsigned int cur = dominant_color(d.ctrl, &usable, &coverage);
+            if(!usable) continue;
+
+            if(!d.color_valid)
+            {
+                d.color_valid     = true;
+                d.last_color_seen = cur;
+                d.last_color_ms   = now_ms;
+                continue;
+            }
+
+            if(cur != d.last_color_seen)
+            {
+                if((now_ms - d.last_color_ms) < 400)
+                {
+                    d.color_streaming = true;
+                }
+                d.last_color_seen = cur;
+                d.last_color_ms   = now_ms;
+            }
+
+            if(d.color_streaming)
+            {
+                if((now_ms - d.last_color_ms) < 900)
+                {
+                    if(stream_ctrl == nullptr)  /* pierwsze animowane urzadzenie = zrodlo koloru */
+                    {
+                        stream_ctrl  = d.ctrl;
+                        stream_color = cur;
+                    }
+                }
+                else
+                {
+                    d.color_streaming = false;
+                }
+            }
+        }
+
+        if(stream_ctrl != nullptr)
+        {
+            /* Kopiuj kolor na mysz (~5 Hz). Częstsze aktualizacje (25-30 Hz)
+               oznaczają ~50 raportów HID/s przez odbiornik 2,4 GHz i zacina-
+               ją ruch kursora. Dalszą część (AJAZZ worker + streaming) robi
+               się sama. */
+            if(mouse_index_ >= 0 && (now_ms - mirror_last_ms_) >= 180)
+            {
+                RGBControllerInterface* mc = devices_[mouse_index_].ctrl;
+                if(mc != nullptr && mc->GetLEDCount() > 0)
+                {
+                    mirror_last_ms_ = now_ms;
+                    mc->SetColor(0, stream_color);
+                    mc->UpdateLEDs();
+                }
+            }
+            need_reapply_ = false;
+            return;
+        }
+    }
 
     /*-----------------------------------------------------*\
     | Najpierw zastosuj biezacy stan (zmiana myszki,        |
@@ -869,6 +1007,7 @@ void OpenRGBMouseSyncPlugin::Tick()
         {
             DeviceInfo& dev = devices_[i];
             if(dev.is_mouse || dev.ctrl == nullptr || dev.excluded || !dev.usable) continue;
+            if(dev.color_streaming) continue;   /* aktualnie animowane (efekt) - nie adoptujemy */
 
             /* urzadzenie sterowane z zewnatrz (np. Aurora): wracamy do niego co 60 s */
             if(dev.external)
@@ -945,6 +1084,7 @@ void OpenRGBMouseSyncPlugin::Tick()
                 active_speed_  = last_mouse_.speed;
                 active_bright_ = last_mouse_.brightness;
             }
+            ApplyAjazzToMouse();    /* fizyczna mysz dostaje adoptowany kolor */
             need_reapply_ = false;
             PushStaticToTargets();
             UpdateStatus(QString("nowy kolor z: %1").arg(QString::fromStdString(dev.ctrl->GetName())));
@@ -1122,66 +1262,247 @@ void OpenRGBMouseSyncPlugin::SendAjazzBegin()
 
 void OpenRGBMouseSyncPlugin::ApplyAjazzToMouse()
 {
-    /* wylaczenie */
-    if(active_effect_ == EFFECT_OFF)
+    EnqueueAjazz(active_effect_, master_color_, active_bright_);
+}
+
+void OpenRGBMouseSyncPlugin::EnqueueAjazz(int effect, unsigned int color, int brightness)
+{
+    /* Nie wysylamy synchronicznie (Sleep 400 ms blokowalby GUI przy kazdej
+       zmianie koloru, np. przy animacji z wtyczki Effects). Zapisujemy tylko
+       najnowszy stan - watek roboczy wysle go w tle, z throttlingiem. */
     {
+        std::lock_guard<std::mutex> lock(ajazz_mutex_);
+        ajazz_pending_.valid      = true;
+        ajazz_pending_.effect     = effect;
+        ajazz_pending_.color      = color;
+        ajazz_pending_.brightness = brightness;
+    }
+
+    if(!ajazz_worker_running_)
+    {
+        ajazz_stop_           = false;
+        ajazz_worker_running_ = true;
+        ajazz_thread_         = std::thread(&OpenRGBMouseSyncPlugin::AjazzWorkerLoop, this);
+    }
+
+    ajazz_cv_.notify_one();
+}
+
+void OpenRGBMouseSyncPlugin::AjazzWorkerLoop()
+{
+    for(;;)
+    {
+        AjazzRequest req;
+
+        {
+            std::unique_lock<std::mutex> lock(ajazz_mutex_);
+
+            ajazz_cv_.wait(lock, [this]() { return ajazz_stop_ || ajazz_pending_.valid; });
+
+            if(ajazz_pending_.valid)
+            {
+                req = ajazz_pending_;
+                ajazz_pending_.valid = false;
+            }
+            else if(ajazz_stop_)
+            {
+                break;
+            }
+        }
+
+        if(req.valid)
+        {
+            SendAjazzState(req.effect, req.color, req.brightness);
+        }
+    }
+}
+
+void OpenRGBMouseSyncPlugin::StopAjazzWorker()
+{
+    if(ajazz_worker_running_)
+    {
+        {
+            std::lock_guard<std::mutex> lock(ajazz_mutex_);
+            ajazz_stop_ = true;
+        }
+        ajazz_cv_.notify_all();
+
+        if(ajazz_thread_.joinable()) ajazz_thread_.join();
+
+        ajazz_worker_running_ = false;
+        ajazz_have_last_      = false;
+    }
+}
+
+void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int brightness)
+{
+    qint64 now_ms = monotonic_.isValid() ? monotonic_.elapsed() : 0;
+
+    /* wylaczenie */
+    if(effect == EFFECT_OFF)
+    {
+        if(ajazz_have_last_ && ajazz_last_mode_ == 0xFF) return;
+
         unsigned char b[17] = { 0 };
         b[0] = 0x08; b[1] = 0x07; b[4] = 0x4c; b[5] = 0x02; b[6] = 0x00; b[7] = 0x55;
         SendAjazzBegin();
         Sleep(35);
         SendAjazzPacket(b);
+
+        ajazz_last_mode_ = 0xFF;
+        ajazz_have_last_ = true;
         ms_log("AJAZZ: wyslano OFF");
         return;
     }
 
-    if(active_effect_ < EFFECT_STATIC || active_effect_ > EFFECT_COLORFUL_BREATHING) return;
+    if(effect < EFFECT_STATIC || effect > EFFECT_COLORFUL_BREATHING) return;
 
-    /* tryby AJAZZ: 01=Steady, 02=Breathing, 03..06 pozostale efekty (kolejnosc z UI) */
-    static const unsigned char aj_mode_map[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
-    unsigned char mode = aj_mode_map[active_effect_];
+    /*-----------------------------------------------------*\
+    | Fizyczna mysz AJAZZ ma sprzetowo tylko Steady (0x01)  |
+    | i Breathing (0x02). Dla pozostalych efektow uzywamy  |
+    | Steady, a kolory animacji strumieniujemy (OnAnimFrame).|
+    \*-----------------------------------------------------*/
+    unsigned char mode = (effect == EFFECT_BREATHING) ? 0x02 : 0x01;
 
-    int br = active_bright_;
+    int br = brightness;
     if(br < 1) br = 1;
     if(br > 10) br = 10;
     unsigned char aj_bright = (unsigned char)(br * 255 / 10);
 
-    unsigned char m[17] = { 0 };
-    m[0]  = 0x08;
-    m[1]  = 0x07;
-    m[4]  = 0x4c;
-    m[5]  = 0x06;
-    m[6]  = mode;
-    m[7]  = (unsigned char)(0x55 - mode);
-    m[8]  = aj_bright;
-    m[9]  = (unsigned char)(0x55 - aj_bright);
-    m[10] = 0x05;
-    m[11] = 0x50;
+    bool mode_changed       = (!ajazz_have_last_) || (mode != ajazz_last_mode_);
+    bool brightness_changed = mode_changed || (aj_bright != ajazz_last_bright_);
+    bool color_changed      = (!ajazz_have_last_) || (color != ajazz_last_color_);
 
-    SendAjazzBegin();
-    Sleep(35);
-    SendAjazzPacket(m);
-    Sleep(400); /* firmware AJAZZ potrzebuje czasu po zmianie trybu zanim przyswoi kolor */
+    /*-----------------------------------------------------*\
+    | Strumien kolorow (~5 Hz), ale TYLKO gdy mysz stoi.     |
+    |                                                  *    |
+    | Firmware AJAZZ przy kazdej zmianie koloru na chwile   |
+    | wstrzymuje raportowanie ruchu (kursor sie zacina).    |
+    | Dlatego podczas ruchu kursora nie wysylamy zmian      |
+    | koloru - wtedy ruch jest calkowicie plynny, a kolory  |
+    | animuja, gdy mysz odpoczywa.                          |
+    \*-----------------------------------------------------*/
+    {
+        static POINT  last_pos     = { 0, 0 };
+        static bool   pos_valid    = false;
+        static qint64 last_move_ms = 0;
 
-    /* kolor wysylamy PO ustawieniu trybu - tak robi program AJAZZ */
-    unsigned char r  = (unsigned char)RGBGetRValue(master_color_);
-    unsigned char g  = (unsigned char)RGBGetGValue(master_color_);
-    unsigned char bl = (unsigned char)RGBGetBValue(master_color_);
+        POINT pos = { 0, 0 };
+        if(GetCursorPos(&pos))
+        {
+            if(!pos_valid || pos.x != last_pos.x || pos.y != last_pos.y)
+            {
+                pos_valid    = true;
+                last_pos     = pos;
+                last_move_ms = now_ms;
+            }
+        }
 
-    unsigned char c[17] = { 0 };
-    c[0] = 0x08;
-    c[1] = 0x07;
-    c[4] = 0x2c;
-    c[5] = 0x04;
-    c[6] = r;
-    c[7] = g;
-    c[8] = bl;
-    c[9] = (unsigned char)((0x55 - r - g - bl) & 0xFF);
+        bool user_moving = pos_valid && (now_ms - last_move_ms) < 400;
 
-    SendAjazzBegin();
-    Sleep(35);
-    SendAjazzPacket(c);
+        if(ajazz_have_last_ && !mode_changed && !brightness_changed)
+        {
+            if(user_moving
+            || (ajazz_last_color_send_ms_ != 0 && (now_ms - ajazz_last_color_send_ms_) < 200))
+            {
+                {
+                    std::lock_guard<std::mutex> lock(ajazz_mutex_);
+                    if(!ajazz_pending_.valid)
+                    {
+                        ajazz_pending_.valid      = true;
+                        ajazz_pending_.effect     = effect;
+                        ajazz_pending_.color      = color;
+                        ajazz_pending_.brightness = brightness;
+                    }
+                }
+                Sleep(user_moving ? 80 : 120);
+                return;
+            }
+        }
+    }
 
-    ms_log(QString("AJAZZ: wyslano tryb=%1 kolor=%2,%3,%4 jasnosc=%5").arg(mode).arg(r).arg(g).arg(bl).arg(aj_bright));
+    if(mode_changed || brightness_changed)
+    {
+        unsigned char m[17] = { 0 };
+        m[0]  = 0x08;
+        m[1]  = 0x07;
+        m[4]  = 0x4c;
+        m[5]  = 0x06;
+        m[6]  = mode;
+        m[7]  = (unsigned char)(0x55 - mode);
+        m[8]  = aj_bright;
+        m[9]  = (unsigned char)(0x55 - aj_bright);
+        m[10] = 0x05;
+        m[11] = 0x50;
+
+        SendAjazzBegin();
+        Sleep(35);
+        SendAjazzPacket(m);
+
+        ajazz_last_mode_   = mode;
+        ajazz_last_bright_ = aj_bright;
+
+        /* firmware AJAZZ potrzebuje czasu po zmianie trybu zanim przyswoi kolor */
+        Sleep(mode_changed ? 400 : 35);
+    }
+
+    if(mode_changed || brightness_changed || color_changed)
+    {
+        /* kolor wysylamy PO ustawieniu trybu - tak robi program AJAZZ */
+        unsigned char r  = (unsigned char)RGBGetRValue(color);
+        unsigned char g  = (unsigned char)RGBGetGValue(color);
+        unsigned char bl = (unsigned char)RGBGetBValue(color);
+
+        unsigned char c[17] = { 0 };
+        c[0] = 0x08;
+        c[1] = 0x07;
+        c[4] = 0x2c;
+        c[5] = 0x04;
+        c[6] = r;
+        c[7] = g;
+        c[8] = bl;
+        c[9] = (unsigned char)((0x55 - r - g - bl) & 0xFF);
+
+        SendAjazzBegin();
+        Sleep(20);
+
+        /* przed wyslaniem koloru wez najswiezszy oczekujacy kolor
+           (np. kolejna klatka animacji) - mniejsze opoznienie */
+        {
+            std::lock_guard<std::mutex> lock(ajazz_mutex_);
+            if(ajazz_pending_.valid && ajazz_pending_.effect == effect
+            && ajazz_pending_.brightness == brightness)
+            {
+                color = ajazz_pending_.color;
+                ajazz_pending_.valid = false;
+
+                r  = (unsigned char)RGBGetRValue(color);
+                g  = (unsigned char)RGBGetGValue(color);
+                bl = (unsigned char)RGBGetBValue(color);
+                c[6] = r;
+                c[7] = g;
+                c[8] = bl;
+                c[9] = (unsigned char)((0x55 - r - g - bl) & 0xFF);
+            }
+        }
+
+        SendAjazzPacket(c);
+
+        ajazz_last_color_         = color;
+        ajazz_last_color_send_ms_ = monotonic_.isValid() ? monotonic_.elapsed() : 0;
+    }
+
+    ajazz_have_last_ = true;
+
+    /* log z throttlingiem (przy strumieniu kolorow nie zalewamy pliku) */
+    if(mode_changed || brightness_changed || (now_ms - ajazz_last_log_ms_) > 1000)
+    {
+        ajazz_last_log_ms_ = now_ms;
+        ms_log(QString("AJAZZ: wyslano tryb=%1 kolor=%2,%3,%4 jasnosc=%5")
+                   .arg(mode)
+                   .arg((int)RGBGetRValue(color)).arg((int)RGBGetGValue(color)).arg((int)RGBGetBValue(color))
+                   .arg(aj_bright));
+    }
 }
 
 /*---------------------------------------------------------*\
@@ -1264,6 +1585,9 @@ void OpenRGBMouseSyncPlugin::OnEnabledToggled(bool checked)
     {
         last_mouse_ = MouseSnapshot();
         need_reapply_ = true;
+        streaming_ = false;
+        last_mouse_change_ms_ = 0;
+        mirror_last_ms_ = 0;
     }
 
     SaveSettings();

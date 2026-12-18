@@ -62,6 +62,17 @@ the final checksum byte is always `0xC1`.
 The color must be sent **after** the mode packet (after the ~400 ms settle time).
 Sending the color while the previous mode is still active sets the previous mode's color.
 
+Notes from testing:
+
+* The bare color packet is **accepted without a preceding `08 03` begin packet** (verified
+  on hardware) — the AJAZZ driver always sends `begin` first, and the plugin keeps doing
+  the same, but the begin packet is not required for color-only updates.
+* **Every color packet briefly stalls mouse-movement reporting** in the firmware
+  (visible cursor stutter at high rates, even for single bare color packets at 1 Hz).
+  Because of that the plugin never streams colors while the cursor is moving: color-only
+  updates are held back (`GetCursorPos` polling) and sent at ~5 Hz only when the cursor
+  is idle.
+
 ### OFF
 
 ```
@@ -88,20 +99,37 @@ sleep 400 ms
 08 07 … 2C 04 …    (color)
 ```
 
+Color-only updates (mouse already in the right mode/brightness) are send as:
+
+```
+08 03 …            (begin)
+sleep 20 ms
+08 07 … 2C 04 …    (color)
+```
+
+throttled to ~5 Hz and skipped entirely while the cursor is moving.
+
 ## Mode values
 
-| Value | OpenRGB mouse mode name | AJAZZ UI name  | Verified on hardware |
-|------:|-------------------------|----------------|----------------------|
-| `0x01` | Static                 | Steady         | yes                  |
-| `0x02` | Breathing              | Breathing      | yes                  |
-| `0x03` | Rainbow Wave           | Streaming      | no (assumed, UI order) |
-| `0x04` | Spectrum Cycle         | Neon           | no (assumed, UI order) |
-| `0x05` | Single Color Wave      | Single color flow | no (assumed, UI order) |
-| `0x06` | Colorful Breathing     | Colorful breathing | no (assumed, UI order) |
-| `0x07` | Off                    | OFF            | no (plugin uses the `4C 02 00 55` packet for OFF) |
+Hardware sniffing of **every** lighting button in the AJAZZ driver UI (7 buttons,
+`.text.xml` labels `tc_led_mode1..7`) shows the driver only ever emits **two** mode
+values: `0x01` (Steady) and `0x02` (Breathing). The remaining UI labels do not reach
+the device — this firmware simply has no other hardware effects.
 
-The mapping lives in `plugin/OpenRGBMouseSyncPlugin.cpp` (`aj_mode_map`);
-unverified values can be corrected there after a quick test with the AJAZZ UI.
+| Value | AJAZZ UI name | Verified on hardware |
+|------:|---------------|----------------------|
+| `0x01` | Steady (also used for all OpenRGB "static-like" modes) | yes |
+| `0x02` | Breathing | yes |
+| `4C 02 00 55` | OFF | yes (plugin off packet) |
+
+How the plugin handles the OpenRGB mouse modes:
+
+| OpenRGB mouse mode | Physical mouse | Other devices |
+|--------------------|----------------|---------------|
+| Static | `0x01` + color | solid color |
+| Breathing | `0x02` + color + brightness | 25 fps software breathing |
+| Rainbow Wave, Spectrum Cycle, Single Color Wave, Colorful Breathing | `0x01` (Steady) + **streamed animation colors** (~5 Hz, idle only) | 25 fps software animation |
+| Off | `4C 02 00 55` | off (black) |
 
 ## How it was captured (for future reverse engineering)
 
