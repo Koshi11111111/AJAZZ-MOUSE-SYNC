@@ -40,8 +40,12 @@ packets this firmware ignores.
   (motherboard, RAM, GPU, strip…) → the mouse is set to `Static` with that color and
   every device receives it. (The new color must be solid and stable for ~0.8 s.)
 * **Physical mouse actually changes**: the plugin sends the captured AJAZZ feature-report
-  packets (mode + brightness + color) straight to the HID device — see
+  packets (mode + brightness + speed + color) straight to the HID device — see
   [`PROTOCOL.md`](PROTOCOL.md).
+* **Breathing speed**: in `Breathing` mode the OpenRGB speed slider (1–5, exactly like
+  the AJAZZ app; stock OpenRGB's 1–10 is mapped onto 1–5) goes into the speed byte of
+  the AJAZZ mode packet (`<speed> <0x55-speed>`); changing the speed immediately resends
+  the mode packet. `Static` has no speed (same as the original app).
 * Runs inside OpenRGB GUI (plugin API v5), no Python/scripts needed; optional Python
   fallback is in [`tools/`](tools).
 

@@ -40,7 +40,11 @@ w OpenRGB wysyła pakiety, których to firmware nie przyjmuje.
   (płyta, RAM, GPU, pasek…) → mysz dostaje `Static` z tym kolorem, a wszystkie urządzenia
   są przemalowane. (Nowy kolor musi być jednolity i utrzymać się ~0,8 s.)
 * **Fizyczna mysz naprawdę się zmienia**: plugin wysyła do urządzenia HID przechwycone
-  pakiety AJAZZ (tryb + jasność + kolor) — szczegóły w [`PROTOCOL.md`](PROTOCOL.md).
+  pakiety AJAZZ (tryb + jasność + prędkość + kolor) — szczegóły w [`PROTOCOL.md`](PROTOCOL.md).
+* **Prędkość Breathing**: w trybie `Breathing` suwak prędkości w OpenRGB (1–5 — dokładnie
+  jak w aplikacji AJAZZ; w standardowym OpenRGB 1–10 jest mapowane na 1–5) trafia do
+  bajtu prędkości pakietu trybu AJAZZ (`<speed> <0x55-speed>`), a zmiana prędkości
+  od razu przesyła nowy pakiet trybu. W `Static` prędkości nie ma (jak w oryginale).
 * Działa jako plugin w GUI OpenRGB (API v5), bez Pythona/skryptów; opcjonalny fallback
   w Pythonie jest w [`tools/`](tools).
 

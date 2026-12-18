@@ -91,7 +91,8 @@ private:
         int          mode_idx   = -1;
         std::string  mode_name;
         unsigned int color      = 0;
-        int          speed      = 5;
+        int          speed      = 5;   /* znormalizowana 1..10 (do animacji programowych) */
+        int          hw_speed   = 5;   /* sprzetowa 1..5 (bajt predkosci pakietu AJAZZ)     */
         int          brightness = 10;
     };
 
@@ -121,11 +122,12 @@ private:
         int          effect     = 0;
         unsigned int color      = 0;
         int          brightness = 10;
+        int          speed      = 5;   /* sprzetowa 1..5 (bajt predkosci pakietu AJAZZ) */
     };
     void    ApplyAjazzToMouse();
-    void    EnqueueAjazz(int effect, unsigned int color, int brightness);
+    void    EnqueueAjazz(int effect, unsigned int color, int brightness, int speed);
     void    AjazzWorkerLoop();
-    void    SendAjazzState(int effect, unsigned int color, int brightness);
+    void    SendAjazzState(int effect, unsigned int color, int brightness, int speed);
     void    StopAjazzWorker();
     bool    OpenAjazzDevice();
     void    CloseAjazzDevice();
@@ -149,6 +151,7 @@ private:
     bool                        ajazz_worker_running_ = false;
     unsigned char               ajazz_last_mode_          = 0;
     int                         ajazz_last_bright_        = -1;
+    int                         ajazz_last_speed_         = -1;
     unsigned int                ajazz_last_color_         = 0;
     bool                        ajazz_have_last_          = false;
     qint64                      ajazz_last_log_ms_        = 0;
@@ -193,6 +196,7 @@ private:
     unsigned int                master_color_   = 0x0000FF; /* czerwony w formacie RGBColor */
     int                         active_effect_  = 0;
     int                         active_speed_   = 5;
+    int                         active_hw_speed_ = 5;
     int                         active_bright_  = 10;
     bool                        need_reapply_   = true;
     double                      anim_start_sec_ = 0.0;

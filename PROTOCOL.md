@@ -35,17 +35,24 @@ Always sent right before a `0x07` packet, ~30 ms earlier:
 08 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 4A
 ```
 
-### Lighting mode + brightness
+### Lighting mode + brightness + speed
 
 ```
-08 07 00 00 4C 06 <mode> <55-mode> <bright> <55-bright> 05 50 00 00 00 00 CK
+08 07 00 00 4C 06 <mode> <55-mode> <bright> <55-bright> <speed> <55-speed> 00 00 00 00 CK
 ```
 
-* `mode` + complement (`0x55 - mode`) and `bright` + complement (`0x55 - bright`) —
-  the firmware stores two complemented pairs; `0x05 0x50` is also a complement pair
-  (presumably speed, constant `0x05` in every capture).
-* `bright` is 0..255 (the AJAZZ driver's brightness slider raw value).
-* With `mode=2`, `bright=0xFF`: `... CK = 0xF5`.
+* `mode` + complement (`0x55 - mode`), `bright` + complement (`0x55 - bright`) and
+  `speed` + complement (`0x55 - speed`) — the firmware stores three complemented pairs.
+* `bright` is 0..255 (the AJAZZ driver's brightness slider raw value). In the AJAZZ app
+  the brightness slider is only available in **Steady**; captured values: `0xFF` (max),
+  `0x96`, `0x10`.
+* `speed` is **1..5** and only has an effect in **Breathing** (captured by attaching
+  Frida to `OemDrv.exe` while dragging the AJAZZ speed slider: `01 54`, `02 53`, `03 52`,
+  `04 51`, `05 50` = speed 1..5 + complement; each slider step sends only this packet —
+  no color packet). In Steady the driver keeps the last speed value (max `05 50`);
+  OpenRGB's `Static` has no speed slider, so the plugin sends `05 50` there.
+* The checksum does not depend on mode/bright/speed (all pairs sum to `0x55`):
+  `CK = (0x55 - (0x08 + 0x07 + 0x4C + 0x06 + 3 * 0x55)) & 0xFF = 0xF5`.
 * **Timing**: this firmware needs roughly 300–400 ms after a mode change before it
   accepts a color update for the new mode (400 ms is what the plugin uses).
 
@@ -99,11 +106,16 @@ The AJAZZ driver sends this every 30 s:
 
 ```
 08 03 …            (begin)
-08 07 … 4C 06 …    (mode + brightness)
+08 07 … 4C 06 …    (mode + brightness + speed)
 sleep 400 ms
 08 03 …            (begin)
 08 07 … 2C 04 …    (color)
 ```
+
+The mode packet is re-sent when the mode, brightness **or speed** changes. The plugin
+normalises OpenRGB's speed value against the mode's OpenRGB speed range to the 1..5
+hardware scale (`1..5` in the `ajazz-3-modes` OpenRGB fork, `1..10` in stock OpenRGB →
+mapped to 1..5), and uses a 1..10 scale for the software-emulated animation rate.
 
 Color-only updates (mouse already in the right mode/brightness) are send as:
 
@@ -136,7 +148,7 @@ How the plugin handles the OpenRGB mouse modes:
 | OpenRGB mouse mode | Physical mouse | Other devices |
 |--------------------|----------------|---------------|
 | Static | `0x01` + color | solid color |
-| Breathing | `0x02` + color + brightness | 25 fps software breathing |
+| Breathing | `0x02` + color + brightness + speed (1..5) | 25 fps software breathing |
 | Rainbow Wave, Spectrum Cycle, Single Color Wave, Colorful Breathing | `0x01` (Steady) + **streamed animation colors** (~5 Hz, idle only) | 25 fps software animation |
 | Off | `4C 02 00 55` | off (black) |
 
@@ -149,3 +161,8 @@ How the plugin handles the OpenRGB mouse modes:
 * Every feature report the AJAZZ UI sends when changing color / brightness / mode was
   logged with timestamps, then the byte layout and the checksum were derived from the
   diffs between packets.
+* Speed capture (second pass): the app was started normally and Frida attached to the
+  running 32-bit `OemDrv.exe` (`device.attach(pid)`), hooks on the same `hid.dll`
+  exports; dragging the Breathing speed slider produced mode packets with byte 10 =
+  1..5 and byte 11 = `0x55 - speed` while Steady brightness changes only flipped bytes
+  8/9 (`0xFF`, `0x96`, `0x10`).

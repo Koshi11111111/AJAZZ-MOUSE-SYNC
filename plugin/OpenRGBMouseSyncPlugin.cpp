@@ -304,7 +304,7 @@ OpenRGBPluginInfo OpenRGBMouseSyncPlugin::GetPluginInfo()
 
     info.Name               = "Mouse Sync (AJAZZ AJ139 PRO)";
     info.Description        = "Synchronizuje podswietlenie OpenRGB z myszka (AJAZZ AJ139 PRO / Redragon M914 NIX) dwukierunkowo.";
-    info.Version            = "1.1.1";
+    info.Version            = "1.1.2";
     info.Commit             = "local";
     info.URL                = "";
     info.Location           = OPENRGB_PLUGIN_LOCATION_TOP;
@@ -680,8 +680,39 @@ OpenRGBMouseSyncPlugin::MouseSnapshot OpenRGBMouseSyncPlugin::ReadMouse(DeviceIn
     snap.speed      = (flags & MODE_FLAG_HAS_SPEED)      ? (int)ctrl->GetModeSpeed((unsigned int)mode)      : 5;
     snap.brightness = (flags & MODE_FLAG_HAS_BRIGHTNESS) ? (int)ctrl->GetModeBrightness((unsigned int)mode) : 10;
 
-    if(snap.speed < 1) snap.speed = 1;
+    /* Predkosc sprzetowa AJAZZ ma 5 poziomow (przechwycone ze sterownika: bajt 10
+       pakietu trybu = 1..5, bajt 11 = 0x55 - predkosc). Zakres suwaka w OpenRGB
+       bywa rozny (1..5 w forku ajazz-3-modes, 1..10 w standardowym OpenRGB) -
+       normalizujemy do 1..10 (animacje programowe) i 1..5 (pakiet AJAZZ). */
+    if(flags & MODE_FLAG_HAS_SPEED)
+    {
+        int sp_min = (int)ctrl->GetModeSpeedMin((unsigned int)mode);
+        int sp_max = (int)ctrl->GetModeSpeedMax((unsigned int)mode);
+        int sp     = snap.speed;
+        if(sp_max <= sp_min)
+        {
+            snap.speed    = 5;
+            snap.hw_speed = 3;
+        }
+        else
+        {
+            if(sp < sp_min) sp = sp_min;
+            if(sp > sp_max) sp = sp_max;
+            int span = sp_max - sp_min;
+            snap.speed    = 1 + ((sp - sp_min) * 9 + span / 2) / span;   /* 1..10 */
+            snap.hw_speed = 1 + ((sp - sp_min) * 4 + span / 2) / span;   /* 1..5  */
+        }
+    }
+    else
+    {
+        snap.speed    = 5;
+        snap.hw_speed = 5;
+    }
+
+    if(snap.speed < 1)  snap.speed = 1;
     if(snap.speed > 10) snap.speed = 10;
+    if(snap.hw_speed < 1) snap.hw_speed = 1;
+    if(snap.hw_speed > 5) snap.hw_speed = 5;
     if(snap.brightness < 1) snap.brightness = 1;
     if(snap.brightness > 10) snap.brightness = 10;
 
@@ -718,7 +749,7 @@ void OpenRGBMouseSyncPlugin::OnAnimFrame()
     {
         double t = anim_clock_.isValid() ? (double)anim_clock_.nsecsElapsed() / 1000000000.0 : 0.0;
         unsigned int mcolor = evaluate_effect(active_effect_, t, 0, 1, master_color_, active_speed_, active_bright_);
-        EnqueueAjazz(active_effect_, mcolor, active_bright_);
+        EnqueueAjazz(active_effect_, mcolor, active_bright_, active_hw_speed_);
     }
 }
 
@@ -829,16 +860,18 @@ void OpenRGBMouseSyncPlugin::Tick()
                       || (snap.mode_name   != last_mouse_.mode_name)
                       || (snap.color       != last_mouse_.color)
                       || (snap.speed       != last_mouse_.speed)
+                      || (snap.hw_speed    != last_mouse_.hw_speed)
                       || (snap.brightness  != last_mouse_.brightness);
 
     if(mouse_changed)
     {
-        last_mouse_    = snap;
-        master_color_  = snap.color;
-        active_effect_ = mode_name_to_effect(snap.mode_name);
-        active_speed_  = snap.speed;
-        active_bright_ = snap.brightness;
-        need_reapply_  = true;
+        last_mouse_       = snap;
+        master_color_     = snap.color;
+        active_effect_    = mode_name_to_effect(snap.mode_name);
+        active_speed_     = snap.speed;
+        active_hw_speed_  = snap.hw_speed;
+        active_bright_    = snap.brightness;
+        need_reapply_     = true;
 
         /* wykrywanie strumienia kolorow (np. wtyczka Effects / animacja) */
         qint64 mnow = monotonic_.isValid() ? monotonic_.elapsed() : 0;
@@ -986,7 +1019,7 @@ void OpenRGBMouseSyncPlugin::Tick()
             {
                 mirror_last_ms_ = now_ms;
                 master_color_   = stream_color;
-                EnqueueAjazz(EFFECT_STATIC, stream_color, active_bright_);
+                EnqueueAjazz(EFFECT_STATIC, stream_color, active_bright_, active_hw_speed_);
             }
             need_reapply_ = false;
             return;
@@ -1155,7 +1188,9 @@ void OpenRGBMouseSyncPlugin::UpdateStatus(const QString& extra)
 | Przechwycone z programu AJAZZ (raport feature nr 8, 17 B): |
 |  08 03 00 ...                                    "start"   |
 |  08 07 00 00 4c 06 <tryb> <55-tryb> <jasn> <55-jasn>       |
-|        05 50 00 00 00 00                       tryb/jasn.  |
+|        <predk> <55-predk> 00 00 00 00     tryb/jasn./predk.|
+|  (predkosc 1..5 - tylko Breathing; przechwycone ze sterow-  |
+|   nika: 01 54, 02 53, 03 52, 04 51, 05 50)                  |
 |  08 03 00 ...                                    "start"   |
 |  08 07 00 00 2c 04 RR GG BB <55-R-G-B> 00 ...    kolor     |
 |  [16] = (0x55 - suma(bajtow 0..15)) & 0xFF                 |
@@ -1382,10 +1417,10 @@ void OpenRGBMouseSyncPlugin::SendAjazzBegin()
 
 void OpenRGBMouseSyncPlugin::ApplyAjazzToMouse()
 {
-    EnqueueAjazz(active_effect_, master_color_, active_bright_);
+    EnqueueAjazz(active_effect_, master_color_, active_bright_, active_hw_speed_);
 }
 
-void OpenRGBMouseSyncPlugin::EnqueueAjazz(int effect, unsigned int color, int brightness)
+void OpenRGBMouseSyncPlugin::EnqueueAjazz(int effect, unsigned int color, int brightness, int speed)
 {
     /* Nie wysylamy synchronicznie (Sleep 400 ms blokowalby GUI przy kazdej
        zmianie koloru, np. przy animacji z wtyczki Effects). Zapisujemy tylko
@@ -1396,6 +1431,7 @@ void OpenRGBMouseSyncPlugin::EnqueueAjazz(int effect, unsigned int color, int br
         ajazz_pending_.effect     = effect;
         ajazz_pending_.color      = color;
         ajazz_pending_.brightness = brightness;
+        ajazz_pending_.speed      = speed;
     }
 
     if(!ajazz_worker_running_)
@@ -1432,7 +1468,7 @@ void OpenRGBMouseSyncPlugin::AjazzWorkerLoop()
 
         if(req.valid)
         {
-            SendAjazzState(req.effect, req.color, req.brightness);
+            SendAjazzState(req.effect, req.color, req.brightness, req.speed);
         }
     }
 }
@@ -1454,7 +1490,7 @@ void OpenRGBMouseSyncPlugin::StopAjazzWorker()
     }
 }
 
-void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int brightness)
+void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int brightness, int speed)
 {
     qint64 now_ms = monotonic_.isValid() ? monotonic_.elapsed() : 0;
 
@@ -1489,8 +1525,16 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
     if(br > 10) br = 10;
     unsigned char aj_bright = (unsigned char)(br * 255 / 10);
 
+    /* predkosc: sprzetowo 1..5 (bajt 10 pakietu trybu, bajt 11 = 0x55 - predkosc)
+       - przechwycone ze sterownika AJAZZ przy przesuwaniu suwaka Breathing */
+    int sp = speed;
+    if(sp < 1) sp = 1;
+    if(sp > 5) sp = 5;
+    unsigned char aj_speed = (unsigned char)sp;
+
     bool mode_changed       = (!ajazz_have_last_) || (mode != ajazz_last_mode_);
     bool brightness_changed = mode_changed || (aj_bright != ajazz_last_bright_);
+    bool speed_changed      = mode_changed || (aj_speed != ajazz_last_speed_);
     bool color_changed      = (!ajazz_have_last_) || (color != ajazz_last_color_);
 
     /*-----------------------------------------------------*\
@@ -1527,7 +1571,7 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
 
         bool user_moving = raw_moving || (pos_valid && (now_ms - last_move_ms) < 400);
 
-        if(ajazz_have_last_ && !mode_changed && !brightness_changed)
+        if(ajazz_have_last_ && !mode_changed && !brightness_changed && !speed_changed)
         {
             if(user_moving
             || (ajazz_last_color_send_ms_ != 0 && (now_ms - ajazz_last_color_send_ms_) < 200))
@@ -1540,6 +1584,7 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
                         ajazz_pending_.effect     = effect;
                         ajazz_pending_.color      = color;
                         ajazz_pending_.brightness = brightness;
+                        ajazz_pending_.speed      = speed;
                     }
                 }
                 Sleep(user_moving ? 80 : 120);
@@ -1548,7 +1593,7 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
         }
     }
 
-    if(mode_changed || brightness_changed)
+    if(mode_changed || brightness_changed || speed_changed)
     {
         unsigned char m[17] = { 0 };
         m[0]  = 0x08;
@@ -1559,8 +1604,8 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
         m[7]  = (unsigned char)(0x55 - mode);
         m[8]  = aj_bright;
         m[9]  = (unsigned char)(0x55 - aj_bright);
-        m[10] = 0x05;
-        m[11] = 0x50;
+        m[10] = aj_speed;
+        m[11] = (unsigned char)(0x55 - aj_speed);
 
         SendAjazzBegin();
         Sleep(35);
@@ -1568,6 +1613,7 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
 
         ajazz_last_mode_   = mode;
         ajazz_last_bright_ = aj_bright;
+        ajazz_last_speed_  = aj_speed;
 
         /* firmware AJAZZ potrzebuje czasu po zmianie trybu zanim przyswoi kolor */
         Sleep(mode_changed ? 400 : 35);
@@ -1598,7 +1644,8 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
         {
             std::lock_guard<std::mutex> lock(ajazz_mutex_);
             if(ajazz_pending_.valid && ajazz_pending_.effect == effect
-            && ajazz_pending_.brightness == brightness)
+            && ajazz_pending_.brightness == brightness
+            && ajazz_pending_.speed == speed)
             {
                 color = ajazz_pending_.color;
                 ajazz_pending_.valid = false;
@@ -1622,13 +1669,14 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
     ajazz_have_last_ = true;
 
     /* log z throttlingiem (przy strumieniu kolorow nie zalewamy pliku) */
-    if(mode_changed || brightness_changed || (now_ms - ajazz_last_log_ms_) > 1000)
+    if(mode_changed || brightness_changed || speed_changed || (now_ms - ajazz_last_log_ms_) > 1000)
     {
         ajazz_last_log_ms_ = now_ms;
-        ms_log(QString("AJAZZ: wyslano tryb=%1 kolor=%2,%3,%4 jasnosc=%5")
+        ms_log(QString("AJAZZ: wyslano tryb=%1 kolor=%2,%3,%4 jasnosc=%5 predkosc=%6")
                    .arg(mode)
                    .arg((int)RGBGetRValue(color)).arg((int)RGBGetGValue(color)).arg((int)RGBGetBValue(color))
-                   .arg(aj_bright));
+                   .arg(aj_bright)
+                   .arg(aj_speed));
     }
 }
 
