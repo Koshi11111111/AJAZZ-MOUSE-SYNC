@@ -7,7 +7,10 @@ w OpenRGB wysyła pakiety, których to firmware nie przyjmuje.
 
 > OpenRGB nazywa mysz **„Redragon M914 NIX (Wireless)”** — obie myszki używają tej samej
 > platformy Areson (VID `25A7`, PID `FA7C`). Nazwa jest tylko kosmetyczna; plugin celuje
-> w to urządzenie.
+> w to urządzenie. Żeby zamiast tego pokazywało się **„AJAZZ AJ139 PRO (Wireless)”**,
+> uruchom `tools\patch_openrgb_name.ps1` (podmienia dwa stringi z nazwą w zainstalowanym
+> `OpenRGB.exe`; kopia `OpenRGB.exe.bak-redragon` zostaje; po aktualizacji OpenRGB
+> uruchom ponownie — plugin rozpoznaje obie nazwy).
 
 ## Funkcje
 

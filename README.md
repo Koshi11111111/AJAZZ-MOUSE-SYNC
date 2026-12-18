@@ -7,7 +7,10 @@ packets this firmware ignores.
 
 > OpenRGB names the mouse **"Redragon M914 NIX (Wireless)"** — both mice use the same
 > Areson platform (VID `25A7`, PID `FA7C`). The name is cosmetic; this plugin targets
-> that device.
+> that device. To show **"AJAZZ AJ139 PRO (Wireless)"** instead, run
+> `tools\patch_openrgb_name.ps1` (patching the two name strings in the installed
+> `OpenRGB.exe`; backup `OpenRGB.exe.bak-redragon` is kept; re-run after an OpenRGB
+> update — the plugin recognizes both names).
 
 ## Features
 
