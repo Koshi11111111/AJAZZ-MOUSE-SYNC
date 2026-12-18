@@ -293,6 +293,7 @@ OpenRGBMouseSyncPlugin::OpenRGBMouseSyncPlugin()
 OpenRGBMouseSyncPlugin::~OpenRGBMouseSyncPlugin()
 {
     StopAjazzWorker();
+    StopMouseWatcher();
     CloseAjazzDevice();
     UnregisterCallbacks();
 }
@@ -303,7 +304,7 @@ OpenRGBPluginInfo OpenRGBMouseSyncPlugin::GetPluginInfo()
 
     info.Name               = "Mouse Sync (AJAZZ AJ139 PRO)";
     info.Description        = "Synchronizuje podswietlenie OpenRGB z myszka (AJAZZ AJ139 PRO / Redragon M914 NIX) dwukierunkowo.";
-    info.Version            = "1.0";
+    info.Version            = "1.1.1";
     info.Commit             = "local";
     info.URL                = "";
     info.Location           = OPENRGB_PLUGIN_LOCATION_TOP;
@@ -336,6 +337,8 @@ void OpenRGBMouseSyncPlugin::Load(OpenRGBPluginAPIInterface* plugin_api_ptr)
 
     loaded_ = true;
     monotonic_.start();
+
+    StartMouseWatcher();
 
     ms_log("Load: plugin zaladowany");
 
@@ -378,6 +381,7 @@ void OpenRGBMouseSyncPlugin::Unload()
     eval_queued_.store(false);
 
     StopAjazzWorker();
+    StopMouseWatcher();
     CloseAjazzDevice();
 }
 
@@ -960,19 +964,29 @@ void OpenRGBMouseSyncPlugin::Tick()
 
         if(stream_ctrl != nullptr)
         {
-            /* Kopiuj kolor na mysz (~5 Hz). Częstsze aktualizacje (25-30 Hz)
-               oznaczają ~50 raportów HID/s przez odbiornik 2,4 GHz i zacina-
-               ją ruch kursora. Dalszą część (AJAZZ worker + streaming) robi
-               się sama. */
-            if(mouse_index_ >= 0 && (now_ms - mirror_last_ms_) >= 180)
+            /*-------------------------------------------------*\
+            | Kolor z animowanego urzadzenia idzie do fizycznej  |
+            | myszki WYLACZNIE natywnym protokolem AJAZZ (watek  |
+            | roboczy sam wstrzymuje wysylke, gdy mysz sie rusza |
+            | - patrz SendAjazzState).                           |
+            |                                                    |
+            | NIE WOLNO tu wolac mc->SetColor()/UpdateLEDs() na  |
+            | kontrolerze myszki w OpenRGB: RGBController_Areson |
+            | wysyla wtedy wlasny raport feature HID do          |
+            | odbiornika 2,4 GHz (hid_send_feature_report), a    |
+            | firmware AJAZZ po KAZDYM raporcie feature na       |
+            | chwile wstrzymuje raportowanie ruchu. Ten strumien |
+            | nie byl bramkowany ruchem myszy, wiec kursor       |
+            | zacinal sie non stop (~5 raportow HID/s), nawet    |
+            | gdy dioda myszki stala (pakiety AJAZZ czekaly na   |
+            | bezczynnosc).                                      |
+            \*-------------------------------------------------*/
+            if(mouse_index_ >= 0 && active_effect_ == EFFECT_STATIC
+            && (now_ms - mirror_last_ms_) >= 180)
             {
-                RGBControllerInterface* mc = devices_[mouse_index_].ctrl;
-                if(mc != nullptr && mc->GetLEDCount() > 0)
-                {
-                    mirror_last_ms_ = now_ms;
-                    mc->SetColor(0, stream_color);
-                    mc->UpdateLEDs();
-                }
+                mirror_last_ms_ = now_ms;
+                master_color_   = stream_color;
+                EnqueueAjazz(EFFECT_STATIC, stream_color, active_bright_);
             }
             need_reapply_ = false;
             return;
@@ -1151,6 +1165,112 @@ static unsigned char ajazz_checksum(const unsigned char* b)
     unsigned int sum = 0;
     for(int i = 0; i < 16; i++) sum += b[i];
     return (unsigned char)((0x55 - sum) & 0xFF);
+}
+
+/*---------------------------------------------------------*\
+| Nasluch ruchu fizycznej myszki przez Raw Input (WM_INPUT). |
+| Dziala takze w grach, ktore przechwytuja kursor (wtedy     |
+| GetCursorPos stoi w miejscu i wygladaloby, ze mysz stoi).  |
+\*---------------------------------------------------------*/
+static std::atomic<ULONGLONG> g_mouse_move_tick{0};
+
+static ULONGLONG ms_mouse_move_tick()
+{
+    return g_mouse_move_tick.load();
+}
+
+static LRESULT CALLBACK ms_mouse_watcher_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if(msg == WM_INPUT)
+    {
+        RAWINPUT raw;
+        UINT     size = sizeof(raw);
+
+        if(GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1
+        && raw.header.dwType == RIM_TYPEMOUSE)
+        {
+            const RAWMOUSE& m = raw.data.mouse;
+            bool moved = false;
+
+            if(m.usFlags & MOUSE_MOVE_ABSOLUTE)
+            {
+                static LONG px = -1, py = -1;
+                LONG x = (LONG)m.lLastX, y = (LONG)m.lLastY;
+                if(x != px || y != py)
+                {
+                    px = x;
+                    py = y;
+                    moved = true;
+                }
+            }
+            else if(m.lLastX != 0 || m.lLastY != 0)
+            {
+                moved = true;
+            }
+
+            if(moved) g_mouse_move_tick.store(GetTickCount64());
+        }
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ms_mouse_watcher_thread(std::atomic<bool>* stop)
+{
+    const wchar_t* cls_name = L"OpenRGBMouseSyncRawInput";
+
+    WNDCLASSEXW wc = { 0 };
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = &ms_mouse_watcher_proc;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.lpszClassName = cls_name;
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, cls_name, L"", 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if(hwnd != nullptr)
+    {
+        RAWINPUTDEVICE rid;
+        rid.usUsagePage = 0x01; /* Generic Desktop */
+        rid.usUsage     = 0x02; /* Mouse */
+        rid.dwFlags     = RIDEV_INPUTSINK;
+        rid.hwndTarget  = hwnd;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
+        while(!stop->load())
+        {
+            MSG msg;
+            while(PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(4);
+        }
+
+        DestroyWindow(hwnd);
+    }
+
+    UnregisterClassW(cls_name, wc.hInstance);
+}
+
+void OpenRGBMouseSyncPlugin::StartMouseWatcher()
+{
+    if(mouse_watch_running_) return;
+
+    mouse_watch_stop_.store(false);
+    mouse_watch_running_ = true;
+    mouse_watch_thread_  = std::thread(&ms_mouse_watcher_thread, &mouse_watch_stop_);
+}
+
+void OpenRGBMouseSyncPlugin::StopMouseWatcher()
+{
+    if(!mouse_watch_running_) return;
+
+    mouse_watch_stop_.store(true);
+    if(mouse_watch_thread_.joinable()) mouse_watch_thread_.join();
+    mouse_watch_running_ = false;
 }
 
 bool OpenRGBMouseSyncPlugin::OpenAjazzDevice()
@@ -1375,12 +1495,16 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
 
     /*-----------------------------------------------------*\
     | Strumien kolorow (~5 Hz), ale TYLKO gdy mysz stoi.     |
-    |                                                  *    |
-    | Firmware AJAZZ przy kazdej zmianie koloru na chwile   |
-    | wstrzymuje raportowanie ruchu (kursor sie zacina).    |
-    | Dlatego podczas ruchu kursora nie wysylamy zmian      |
-    | koloru - wtedy ruch jest calkowicie plynny, a kolory  |
-    | animuja, gdy mysz odpoczywa.                          |
+    |                                                        |
+    | Firmware AJAZZ przy kazdym raporcie feature (zmiana   |
+    | koloru, trybu) na chwile wstrzymuje raportowanie      |
+    | ruchu (kursor sie zacina). Dlatego podczas ruchu      |
+    | myszy nie wysylamy nic - wtedy ruch jest calkowicie   |
+    | plynny, a kolory animuja, gdy mysz odpoczywa.         |
+    |                                                        |
+    | Ruch wykrywamy dwojako: przez Raw Input (dziala tez    |
+    | w grach z przechwyconym kursorem, gdzie GetCursorPos   |
+    | stoi w miejscu) oraz przez GetCursorPos (fallback).   |
     \*-----------------------------------------------------*/
     {
         static POINT  last_pos     = { 0, 0 };
@@ -1398,7 +1522,10 @@ void OpenRGBMouseSyncPlugin::SendAjazzState(int effect, unsigned int color, int 
             }
         }
 
-        bool user_moving = pos_valid && (now_ms - last_move_ms) < 400;
+        ULONGLONG raw_tick  = ms_mouse_move_tick();
+        bool      raw_moving = (raw_tick != 0) && ((GetTickCount64() - raw_tick) < 400);
+
+        bool user_moving = raw_moving || (pos_valid && (now_ms - last_move_ms) < 400);
 
         if(ajazz_have_last_ && !mode_changed && !brightness_changed)
         {

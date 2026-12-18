@@ -67,11 +67,17 @@ Notes from testing:
 * The bare color packet is **accepted without a preceding `08 03` begin packet** (verified
   on hardware) — the AJAZZ driver always sends `begin` first, and the plugin keeps doing
   the same, but the begin packet is not required for color-only updates.
-* **Every color packet briefly stalls mouse-movement reporting** in the firmware
-  (visible cursor stutter at high rates, even for single bare color packets at 1 Hz).
-  Because of that the plugin never streams colors while the cursor is moving: color-only
-  updates are held back (`GetCursorPos` polling) and sent at ~5 Hz only when the cursor
-  is idle.
+* **Every feature-report packet briefly stalls mouse-movement reporting** in the
+  firmware (visible cursor stutter at high rates, even for single bare color packets at
+  1 Hz). This applies to the AJAZZ packets **and** to the generic `AresonController`
+  packets OpenRGB itself sends (`08 … A0 07 <mode> <R> <G> <B> …` — the firmware ignores
+  them for lighting, but still pauses movement reporting; verified by the v1.1.0 cursor
+  stutter: mirroring Effects colors through `mc->UpdateLEDs()` at ~5 Hz kept the cursor
+  stuttering even while the native AJAZZ stream was idle-gated and the LED stood still).
+  Because of that the plugin never streams colors while the mouse is moving: color-only
+  updates are held back (Raw Input `WM_INPUT` watcher + `GetCursorPos` fallback) and sent
+  at ~5 Hz only when the mouse is idle, and since v1.1.1 the physical mouse is driven
+  exclusively through the AJAZZ packets below (never via the OpenRGB mouse controller).
 
 ### OFF
 
@@ -107,7 +113,10 @@ sleep 20 ms
 08 07 … 2C 04 …    (color)
 ```
 
-throttled to ~5 Hz and skipped entirely while the cursor is moving.
+throttled to ~5 Hz and skipped entirely while the mouse is moving (Raw Input +
+`GetCursorPos`). Colors mirrored from an animation running on other devices (e.g. the
+OpenRGB Effects plugin) use the same color-only path — they are never written to the
+OpenRGB mouse controller (`AresonController`), see the stall note above.
 
 ## Mode values
 

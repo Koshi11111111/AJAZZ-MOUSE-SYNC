@@ -133,6 +133,14 @@ private:
     void    SendAjazzBegin();
     void*   ajazz_handle_ = nullptr;
 
+    /* nasluch ruchu fizycznej myszki przez Raw Input - dziala takze w grach,
+       ktore przechwytuja kursor (GetCursorPos stoi wtedy w miejscu) */
+    void    StartMouseWatcher();
+    void    StopMouseWatcher();
+    std::thread                 mouse_watch_thread_;
+    std::atomic<bool>           mouse_watch_stop_{false};
+    bool                        mouse_watch_running_ = false;
+
     std::thread                 ajazz_thread_;
     std::mutex                  ajazz_mutex_;
     std::condition_variable     ajazz_cv_;

@@ -21,8 +21,12 @@ packets this firmware ignores.
   firmware only has two hardware effects (`Steady`, `Breathing`), so for the other
   modes the plugin puts the mouse in `Steady` and streams the animation colors to it.
 * **Smooth cursor**: the firmware pauses mouse-movement reporting for a moment on
-  every color-change packet, so color updates are only sent while the cursor is idle
-  (moving the mouse never stutters; the colors animate when the mouse rests).
+  every feature-report packet, so color updates are only sent while the mouse is idle
+  (moving the mouse never stutters; the colors animate when the mouse rests). Movement
+  is detected with **Raw Input** (works also in games that capture the cursor, where
+  `GetCursorPos` never moves) with a `GetCursorPos` fallback. Nothing is ever written to
+  the OpenRGB mouse controller (`AresonController`) in the background — its HID reports
+  stall movement too (v1.1.1 fix; v1.1.0 still mirrored Effects colors through it).
 * **Everything → mouse (two-way)**: change the color on any other device in OpenRGB
   (motherboard, RAM, GPU, strip…) → the mouse is set to `Static` with that color and
   every device receives it. (The new color must be solid and stable for ~0.8 s.)
@@ -71,12 +75,17 @@ Open OpenRGB → the **"Mouse Sync"** tab appears on the top bar (plus a tray-me
   other devices (direct per-LED colors or a 25 fps software animation for animated modes).
 * AJAZZ packets are queued to a **worker thread** (the GUI never blocks): the worker
   sends mode → 400 ms → color, coalesces pending updates, throttles color-only updates
-  to ~5 Hz and pauses them while the cursor moves (`GetCursorPos` polling). For the
-  software-emulated modes the worker also receives the animation frames of the mouse
-  itself, so the physical mouse follows the effect (at a smooth ~5 Hz while idle).
+  to ~5 Hz and pauses them while the mouse moves (Raw Input `WM_INPUT` watcher +
+  `GetCursorPos` fallback). For the software-emulated modes the worker also receives
+  the animation frames of the mouse itself, so the physical mouse follows the effect
+  (at a smooth ~5 Hz while idle).
 * Effects streamed by another program (e.g. the OpenRGB Effects plugin) are detected
   per device (`color_streaming`); the first streaming device becomes the mirror color
-  source for the mouse and is never mistaken for a static color.
+  source for the mouse and is never mistaken for a static color. The mirrored color is
+  sent to the physical mouse **only** through the native AJAZZ protocol (idle-gated) —
+  the plugin never calls `SetColor()/UpdateLEDs()` on the OpenRGB mouse controller for
+  mirroring, because every `AresonController` feature report (5 Hz) also makes the
+  firmware pause movement reporting.
 * On target-device change → the new solid color is adopted as master after 0.8 s
   stability; the mouse is set to `Static` with that color and everything is repainted.
 * Devices that are animated by another program via SDK (e.g. Aurora driving a Logitech
@@ -92,10 +101,11 @@ Open OpenRGB → the **"Mouse Sync"** tab appears on the top bar (plus a tray-me
   `Rainbow Wave`, `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing` are
   therefore emulated: the mouse is put in `Steady` and receives streamed animation
   colors (~5 Hz). `Off` uses the captured `4C 02 00 55` packet.
-* Each color-change packet makes the firmware pause mouse-movement reporting for a
-  moment (visible cursor stutter at high update rates). The plugin therefore sends
-  color-only updates only while the cursor is idle and holds them back while the
-  mouse moves.
+* Each feature-report packet (color change, mode change — including the generic
+  `AresonController` reports from OpenRGB itself) makes the firmware pause
+  mouse-movement reporting for a moment (visible cursor stutter at high update rates).
+  The plugin therefore sends color-only updates only while the mouse is idle and holds
+  them back while it moves; it never writes to the OpenRGB mouse controller in a loop.
 * An active effect from the **OpenRGB Effects plugin** overrides colors — stop it
   (`Effects → Stop`).
 * Plugin runs in the OpenRGB GUI process (the OpenRGB service does not load plugins).
