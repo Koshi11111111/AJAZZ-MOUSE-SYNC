@@ -11,6 +11,15 @@ w OpenRGB wysyła pakiety, których to firmware nie przyjmuje.
 > uruchom `tools\patch_openrgb_name.ps1` (podmienia dwa stringi z nazwą w zainstalowanym
 > `OpenRGB.exe`; kopia `OpenRGB.exe.bak-redragon` zostaje; po aktualizacji OpenRGB
 > uruchom ponownie — plugin rozpoznaje obie nazwy).
+>
+> Opcjonalnie: gałąź `ajazz-3-modes` w forku `Koshi11111111/OpenRGB` to OpenRGB zbudowane
+> z okrojonym kontrolerem Areson — mysz pokazuje tam **tylko trzy tryby, które firmware
+> AJ139 PRO naprawdę obsługuje**: `Static` (Steady), `Breathing`, `Off`, i od razu nazywa
+> się **„AJAZZ AJ139 PRO (Wireless)”** (bez patcha exe). Pozostałe tryby OpenRGB
+> (`Rainbow Wave`, `Spectrum Cycle`, `Single Color Wave`, `Colorful Breathing`) nie mają
+> sprzętowego efektu w tym firmware — standardowe OpenRGB nadal je wyświetla i wtedy
+> plugin strumieniuje kolory do myszy (~5 Hz, tylko na postoju) albo lustrzy wtyczkę
+> Effects.
 
 ## Funkcje
 
